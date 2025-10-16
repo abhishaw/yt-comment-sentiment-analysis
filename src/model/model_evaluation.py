@@ -1,202 +1,311 @@
+#!/usr/bin/env python3
+"""
+model_evaluation.py
+
+Robust, corrected script to evaluate a LightGBM sentiment model, log metrics/artifacts to MLflow,
+and ensure the model is logged reliably (tries lightgbm flavor first, falls back to sklearn flavor
+or a pickle artifact backup).
+
+Adjust paths (root_dir, model/vectorizer filenames) as needed for your repository layout.
+"""
+import os
+import json
+import pickle
+import logging
+from typing import Tuple, Any
 
 import numpy as np
 import pandas as pd
-import pickle
-import logging
 import yaml
 import mlflow
 import mlflow.sklearn
+import mlflow.lightgbm
+from mlflow.models import infer_signature
+from mlflow.tracking import MlflowClient
+
 from sklearn.metrics import classification_report, confusion_matrix
 from sklearn.feature_extraction.text import TfidfVectorizer
-import os
+
 import matplotlib.pyplot as plt
 import seaborn as sns
-import json
-from mlflow.models import infer_signature
-
-# logging configuration
-logger = logging.getLogger('model_evaluation')
-logger.setLevel('DEBUG')
-
-console_handler = logging.StreamHandler()
-console_handler.setLevel('DEBUG')
-
-file_handler = logging.FileHandler('model_evaluation_errors.log')
-file_handler.setLevel('ERROR')
-
-formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-console_handler.setFormatter(formatter)
-file_handler.setFormatter(formatter)
-
-logger.addHandler(console_handler)
-logger.addHandler(file_handler)
 
 
+# ---------- Logging ----------
+logger = logging.getLogger("model_evaluation")
+logger.setLevel(logging.DEBUG)
+ch = logging.StreamHandler()
+ch.setLevel(logging.DEBUG)
+fh = logging.FileHandler("model_evaluation_errors.log")
+fh.setLevel(logging.ERROR)
+fmt = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+ch.setFormatter(fmt)
+fh.setFormatter(fmt)
+logger.addHandler(ch)
+logger.addHandler(fh)
+
+
+# ---------- Utility functions ----------
 def load_data(file_path: str) -> pd.DataFrame:
-    """Load data from a CSV file."""
     try:
         df = pd.read_csv(file_path)
-        df.fillna('', inplace=True)  # Fill any NaN values
-        logger.debug('Data loaded and NaNs filled from %s', file_path)
+        df.fillna("", inplace=True)
+        logger.debug("Loaded data from %s (shape=%s)", file_path, df.shape)
         return df
     except Exception as e:
-        logger.error('Error loading data from %s: %s', file_path, e)
+        logger.error("Failed to load data %s: %s", file_path, e)
         raise
 
 
-def load_model(model_path: str):
-    """Load the trained model."""
+def load_pickle(path: str):
     try:
-        with open(model_path, 'rb') as file:
-            model = pickle.load(file)
-        logger.debug('Model loaded from %s', model_path)
-        return model
+        with open(path, "rb") as f:
+            obj = pickle.load(f)
+        logger.debug("Loaded pickle from %s", path)
+        return obj
     except Exception as e:
-        logger.error('Error loading model from %s: %s', model_path, e)
+        logger.error("Failed to load pickle %s: %s", path, e)
         raise
 
 
-def load_vectorizer(vectorizer_path: str) -> TfidfVectorizer:
-    """Load the saved TF-IDF vectorizer."""
+def load_params(path: str) -> dict:
     try:
-        with open(vectorizer_path, 'rb') as file:
-            vectorizer = pickle.load(file)
-        logger.debug('TF-IDF vectorizer loaded from %s', vectorizer_path)
-        return vectorizer
+        with open(path, "r") as f:
+            params = yaml.safe_load(f)
+        logger.debug("Loaded params from %s", path)
+        return params or {}
     except Exception as e:
-        logger.error('Error loading vectorizer from %s: %s', vectorizer_path, e)
+        logger.error("Failed to load params %s: %s", path, e)
         raise
 
 
-def load_params(params_path: str) -> dict:
-    """Load parameters from a YAML file."""
+def evaluate_model(model: Any, X: np.ndarray, y: np.ndarray) -> Tuple[dict, np.ndarray]:
     try:
-        with open(params_path, 'r') as file:
-            params = yaml.safe_load(file)
-        logger.debug('Parameters loaded from %s', params_path)
-        return params
-    except Exception as e:
-        logger.error('Error loading parameters from %s: %s', params_path, e)
-        raise
-
-
-def evaluate_model(model, X_test: np.ndarray, y_test: np.ndarray):
-    """Evaluate the model and log classification metrics and confusion matrix."""
-    try:
-        # Predict and calculate classification metrics
-        y_pred = model.predict(X_test)
-        report = classification_report(y_test, y_pred, output_dict=True)
-        cm = confusion_matrix(y_test, y_pred)
-        
-        logger.debug('Model evaluation completed')
-
+        y_pred = model.predict(X)
+        report = classification_report(y, y_pred, output_dict=True, zero_division=0)
+        cm = confusion_matrix(y, y_pred)
+        logger.debug("Evaluation done: report keys=%s", list(report.keys()))
         return report, cm
     except Exception as e:
-        logger.error('Error during model evaluation: %s', e)
+        logger.error("Evaluation failed: %s", e)
         raise
 
 
-def log_confusion_matrix(cm, dataset_name):
-    """Log confusion matrix as an artifact."""
-    plt.figure(figsize=(8, 6))
-    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues')
-    plt.title(f'Confusion Matrix for {dataset_name}')
-    plt.xlabel('Predicted')
-    plt.ylabel('Actual')
-
-    # Save confusion matrix plot as a file and log it to MLflow
-    cm_file_path = f'confusion_matrix_{dataset_name}.png'
-    plt.savefig(cm_file_path)
-    mlflow.log_artifact(cm_file_path)
-    plt.close()
-
-def save_model_info(run_id: str, model_path: str, file_path: str) -> None:
-    """Save the model run ID and path to a JSON file."""
+def log_confusion_matrix(cm: np.ndarray, filename: str) -> str:
+    """Save confusion matrix plot locally and return the filepath."""
     try:
-        # Create a dictionary with the info you want to save
-        model_info = {
-            'run_id': run_id,
-            'model_path': model_path
-        }
-        # Save the dictionary as a JSON file
-        with open(file_path, 'w') as file:
-            json.dump(model_info, file, indent=4)
-        logger.debug('Model info saved to %s', file_path)
+        plt.figure(figsize=(6, 5))
+        sns.heatmap(cm, annot=True, fmt="d", cmap="Blues")
+        plt.title("Confusion Matrix")
+        plt.xlabel("Predicted")
+        plt.ylabel("Actual")
+        plt.tight_layout()
+        plt.savefig(filename)
+        plt.close()
+        logger.debug("Saved confusion matrix to %s", filename)
+        return filename
     except Exception as e:
-        logger.error('Error occurred while saving the model info: %s', e)
+        logger.error("Failed to save confusion matrix: %s", e)
         raise
 
 
-def main():
-    mlflow.set_tracking_uri("http://ec2-16-170-211-254.eu-north-1.compute.amazonaws.com:5000/")
+def save_json(obj: dict, filepath: str) -> None:
+    try:
+        with open(filepath, "w") as f:
+            json.dump(obj, f, indent=2)
+        logger.debug("Saved JSON to %s", filepath)
+    except Exception as e:
+        logger.error("Failed to save JSON %s: %s", filepath, e)
+        raise
 
-    mlflow.set_experiment('dvc-pipeline-runs')
-    
+
+# ---------- Main ----------
+def main():
+    # --- Configuration: adjust as necessary ---
+    mlflow_tracking_uri = "http://ec2-16-170-211-254.eu-north-1.compute.amazonaws.com:5000/"
+    experiment_name = "dvc-pipeline-1"
+
+    # Paths relative to repo root (adjust if your structure differs)
+    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
+    params_path = os.path.join(root_dir, "params.yaml")
+    model_pickle_path = os.path.join(root_dir, "lgbm_model.pkl")       # existing local model file
+    vectorizer_path = os.path.join(root_dir, "tfidf_vectorizer.pkl")  # saved vectorizer
+    test_data_path = os.path.join(root_dir, "data/interim/test_processed.csv")
+    model_info_filepath = os.path.join(root_dir, "experiment_info.json")
+
+    # Set MLflow
+    mlflow.set_tracking_uri(mlflow_tracking_uri)
+    mlflow.set_experiment(experiment_name)
+
     with mlflow.start_run() as run:
         try:
-            # Load parameters from YAML file
-            root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../'))
-            params = load_params(os.path.join(root_dir, 'params.yaml'))
+            logger.info("Started MLflow run %s", run.info.run_id)
 
-            # Log parameters
-            for key, value in params.items():
-                mlflow.log_param(key, value)
-            
-            # Load model and vectorizer
-            model = load_model(os.path.join(root_dir, 'lgbm_model.pkl'))
-            vectorizer = load_vectorizer(os.path.join(root_dir, 'tfidf_vectorizer.pkl'))
+            # Load params and log them
+            if os.path.exists(params_path):
+                params = load_params(params_path)
+                for k, v in params.items():
+                    try:
+                        mlflow.log_param(k, v)
+                    except Exception:
+                        # mlflow may not accept certain complex types as params; stringify
+                        mlflow.log_param(k, str(v))
+                logger.debug("Logged params to MLflow")
+            else:
+                logger.debug("params.yaml not found at %s", params_path)
 
-            # Load test data for signature inference
-            test_data = load_data(os.path.join(root_dir, 'data/interim/test_processed.csv'))
+            # Load model & vectorizer
+            model = load_pickle(model_pickle_path)
+            vectorizer: TfidfVectorizer = load_pickle(vectorizer_path)
 
-            # Prepare test data
-            X_test_tfidf = vectorizer.transform(test_data['clean_comment'].values)
-            y_test = test_data['category'].values
+            # Load test data
+            test_df = load_data(test_data_path)
+            X_tfidf = vectorizer.transform(test_df["clean_comment"].astype(str).values)
+            y_test = test_df["category"].values
 
-            # Create a DataFrame for signature inference (using first few rows as an example)
-            input_example = pd.DataFrame(X_test_tfidf.toarray()[:5], columns=vectorizer.get_feature_names_out())  # <--- Added for signature
+            # Prepare input_example (dense) for signature - use very small subset
+            if X_tfidf.shape[0] >= 1:
+                n_example = min(5, X_tfidf.shape[0])
+                input_example = pd.DataFrame(X_tfidf.toarray()[:n_example],
+                                             columns=vectorizer.get_feature_names_out())
+            else:
+                # fallback: empty single-row example with zero features
+                input_example = pd.DataFrame(columns=vectorizer.get_feature_names_out())
 
-            # Infer the signature
-            signature = infer_signature(input_example, model.predict(X_test_tfidf[:5]))  # <--- Added for signature
+            # Create a prediction sample for signature inference
+            sample_preds = model.predict(X_tfidf[: max(1, min(5, X_tfidf.shape[0]))])
 
-            # Log model with signature
-            mlflow.sklearn.log_model(
-                model,
-                "lgbm_model",
-                signature=signature,  # <--- Added for signature
-                input_example=input_example  # <--- Added input example
-            )
+            signature = infer_signature(input_example, sample_preds)
 
-            # Save model info
-            model_path = "lgbm_model"
-            save_model_info(run.info.run_id, model_path, 'experiment_info.json')
+            # --- Try to log the model using the best-suited flavor ---
+            logged_model = False
+            log_errors = []
 
-            # Log the vectorizer as an artifact
-            mlflow.log_artifact(os.path.join(root_dir, 'tfidf_vectorizer.pkl'))
+            # 1) If model is a native LightGBM Booster or sklearn wrapper, pick appropriate flavor
+            try:
+                # If it is a sklearn wrapper (LGBMClassifier), mlflow.sklearn should handle it
+                # If it is a native lightgbm.Booster, use mlflow.lightgbm
+                # We attempt lightgbm flavor first (works for booster and sklearn model via underlying booster)
+                try:
+                    mlflow.lightgbm.log_model(
+                        model,
+                        artifact_path="lgbm_model",
+                        signature=signature,
+                        input_example=input_example
+                    )
+                    logger.info("Logged model using mlflow.lightgbm.log_model")
+                    logged_model = True
+                except Exception as lightgbm_exc:
+                    log_errors.append(("lightgbm_log_error", str(lightgbm_exc)))
+                    logger.warning("mlflow.lightgbm.log_model failed: %s", lightgbm_exc)
 
-            # Evaluate model and get metrics
-            report, cm = evaluate_model(model, X_test_tfidf, y_test)
+                    # Try sklearn flavor as a fallback
+                    try:
+                        mlflow.sklearn.log_model(
+                            model,
+                            artifact_path="lgbm_model",
+                            signature=signature,
+                            input_example=input_example
+                        )
+                        logger.info("Logged model using mlflow.sklearn.log_model (fallback)")
+                        logged_model = True
+                    except Exception as sklearn_exc:
+                        log_errors.append(("sklearn_log_error", str(sklearn_exc)))
+                        logger.error("Both lightgbm and sklearn log_model failed: %s ; %s",
+                                     lightgbm_exc, sklearn_exc)
 
-            # Log classification report metrics for the test data
+            except Exception as e:
+                log_errors.append(("model_log_outer_error", str(e)))
+                logger.error("Unexpected error while trying to log model: %s", e)
+
+            # 2) Always create a local pickle backup artifact and log it to ensure something is uploaded
+            try:
+                backup_dir = os.path.join(root_dir, "lgbm_model_backup")
+                os.makedirs(backup_dir, exist_ok=True)
+                backup_pickle = os.path.join(backup_dir, "model.pkl")
+                with open(backup_pickle, "wb") as bf:
+                    pickle.dump(model, bf)
+                mlflow.log_artifact(backup_dir, artifact_path="lgbm_model_backup")
+                logger.info("Logged backup pickle artifact to MLflow under lgbm_model_backup")
+            except Exception as e:
+                log_errors.append(("backup_pickle_error", str(e)))
+                logger.error("Failed to save/log backup pickle: %s", e)
+
+            # 3) Log the vectorizer as an artifact
+            try:
+                mlflow.log_artifact(vectorizer_path, artifact_path="preprocessing")
+                logger.info("Logged vectorizer artifact")
+            except Exception as e:
+                log_errors.append(("vectorizer_artifact_error", str(e)))
+                logger.error("Failed to log vectorizer: %s", e)
+
+            # 4) Evaluate and log metrics
+            report, cm = evaluate_model(model, X_tfidf, y_test)
+
+            # Log classification metrics (per-label)
             for label, metrics in report.items():
                 if isinstance(metrics, dict):
-                    mlflow.log_metrics({
-                        f"test_{label}_precision": metrics['precision'],
-                        f"test_{label}_recall": metrics['recall'],
-                        f"test_{label}_f1-score": metrics['f1-score']
-                    })
+                    for metric_name in ["precision", "recall", "f1-score", "support"]:
+                        val = metrics.get(metric_name)
+                        if val is not None:
+                            # Avoid logging 'support' as a metric name collision; prefix test_
+                            mlflow.log_metric(f"test_{label}_{metric_name}", float(val))
 
-            # Log confusion matrix
-            log_confusion_matrix(cm, "Test Data")
+            # Log aggregate metrics if present (accuracy)
+            if "accuracy" in report:
+                try:
+                    mlflow.log_metric("test_accuracy", float(report["accuracy"]))
+                except Exception:
+                    pass
 
-            # Add important tags
+            # 5) Confusion matrix artifact
+            try:
+                cm_file = os.path.join(root_dir, "confusion_matrix_test.png")
+                log_confusion_matrix(cm, cm_file)
+                mlflow.log_artifact(cm_file, artifact_path="plots")
+                logger.info("Logged confusion matrix plot")
+            except Exception as e:
+                log_errors.append(("confusion_matrix_error", str(e)))
+                logger.error("Failed to save/log confusion matrix: %s", e)
+
+            # 6) Save run/model info json
+            try:
+                model_info = {
+                    "run_id": run.info.run_id,
+                    "artifact_uri": mlflow.get_artifact_uri(),
+                    "model_logged": bool(logged_model),
+                    "errors": log_errors,
+                }
+                save_json(model_info, model_info_filepath)
+                mlflow.log_artifact(model_info_filepath, artifact_path="meta")
+                logger.info("Saved and logged model info JSON")
+            except Exception as e:
+                logger.error("Failed to save/log model info JSON: %s", e)
+
+            # 7) Add tags
             mlflow.set_tag("model_type", "LightGBM")
             mlflow.set_tag("task", "Sentiment Analysis")
             mlflow.set_tag("dataset", "YouTube Comments")
 
-        except Exception as e:
-            logger.error(f"Failed to complete model evaluation: {e}")
-            print(f"Error: {e}")
+            # 8) List artifacts to confirm
+            try:
+                client = MlflowClient()
+                artifacts_root = client.list_artifacts(run.info.run_id, path="")
+                logger.info("Artifacts at run root: %s", [a.path for a in artifacts_root])
+                # list lgbm_model folder if present
+                try:
+                    artifacts_model = client.list_artifacts(run.info.run_id, path="lgbm_model")
+                    logger.info("Artifacts in lgbm_model: %s", [a.path for a in artifacts_model])
+                except Exception:
+                    logger.debug("No lgbm_model artifact folder found")
+            except Exception as e:
+                logger.warning("Could not list artifacts programmatically: %s", e)
 
-if __name__ == '__main__':
+            logger.info("Run finished: %s", run.info.run_id)
+
+        except Exception as exc:
+            logger.error("Top-level failure in run %s: %s", run.info.run_id if 'run' in locals() else "unknown", exc)
+            raise
+
+
+if __name__ == "__main__":
     main()
